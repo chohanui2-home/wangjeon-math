@@ -751,7 +751,7 @@ var GameRec = (function () {
 
     var useId = !!saved.id;
     saving = true;
-    post(useId ? 'game_record_update' : 'game_record_submit', bodyFor(r, useId), function (err, data) {
+    post(useId ? 'game_record_update' : 'game_record_submit', bodyFor(r, useId ? saved.id : 0), function (err, data) {
       if (!err && data && data.ok) {
         if (!useId && data.id) { saved.id = data.id; }
         saved.fp = fp;
@@ -783,7 +783,7 @@ var GameRec = (function () {
     if (fp === saved.fp) { return; }
     var useId = !!saved.id;
     var url = API + '/rest/v1/rpc/' + (useId ? 'game_record_update' : 'game_record_submit');
-    var body = JSON.stringify(bodyFor(r, useId));
+    var body = JSON.stringify(bodyFor(r, useId ? saved.id : 0));
     try {
       if (typeof fetch === 'function') {
         fetch(url, {
