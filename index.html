@@ -1058,7 +1058,8 @@ var GameRec = (function () {
   function fmtTime(sec) { sec = Math.max(0, Math.ceil(sec)); return pad(Math.floor(sec / 60)) + ':' + pad(sec % 60); }
   function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
 
-  var save = { best: {}, muted: false, lastLevel: 1 };
+  /* 공용 태블릿: 마지막에 푼 단계를 남기지 않는다 → 새로 열면 언제나 1단계 */
+  var save = { best: {}, muted: false };
   function readStore() {
     try { var raw = localStorage.getItem(STORE); if (raw) { var o = JSON.parse(raw) || {}; return o; } } catch (e) {}
     return {};
@@ -1342,7 +1343,6 @@ var GameRec = (function () {
     setMood('idle');
     renderLevel(); renderTime(); renderScore(); renderDots(); renderEquation();
     updateTabs();
-    save.lastLevel = levelId; writeStore();
     startTimer();
   }
 
@@ -1789,13 +1789,11 @@ var GameRec = (function () {
     var stored = readStore();
     save.best = stored.best || {};
     save.muted = !!stored.muted;
-    save.lastLevel = stored.lastLevel || 1;
-    if (save.lastLevel < 1 || save.lastLevel > DATA.levels.length) { save.lastLevel = 1; }
     applyMute();
     buildTabs();
     bind();
     setupManifest();
-    startRound(save.lastLevel);
+    startRound(1);
   }
 
   /* test hook */
