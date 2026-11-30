@@ -319,6 +319,20 @@ button{font-family:inherit;cursor:pointer}
   .grec-f input{height:36px}
   .grec-btn{height:38px;margin-top:6px}
 }
+/* 자동 저장 알림: 결과 화면 위쪽에 잠깐 떴다 사라진다 */
+.grec-toast{
+  position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(14px);
+  z-index:95;max-width:min(92vw,420px);padding:11px 16px 10px;border-radius:15px;
+  background:rgba(23,32,48,.94);color:#fff;text-align:center;box-shadow:0 12px 28px rgba(15,23,42,.3);
+  opacity:0;pointer-events:none;transition:opacity .18s ease, transform .18s ease;
+}
+.grec-toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.grec-toast[hidden]{display:none}
+.grec-toast.bad{background:rgba(150,32,32,.95)}
+.grec-toast-t{margin:0;font-size:14px;font-weight:900;letter-spacing:-.02em;word-break:keep-all}
+.grec-toast-s{margin:3px 0 0;font-size:11.5px;font-weight:800;color:#cbd5e1;letter-spacing:-.01em;word-break:keep-all}
+.grec-toast-s[hidden]{display:none}
+@media (prefers-reduced-motion:reduce){.grec-toast{transition:none}}
 .homebtn{
   display:inline-flex;align-items:center;gap:4px;height:30px;padding:0 10px;border-radius:10px;
   background:#FFFFFF;border:1px solid rgba(120,132,152,.34);color:#3C4657;text-decoration:none;
@@ -522,13 +536,16 @@ button{font-family:inherit;cursor:pointer}
 <script>
 /* ==== RECORD PANEL (shared) — ♡왕전초 놀이터 기록 남기기 ==== */
 /* 학년·번호(필수) + 이름(선택)을 적어 Supabase game_records 에 한 줄 남긴다.
-   공용 태블릿 원칙: 브라우저 저장소를 쓰지 않는다(새로고침하면 깨끗).
-   한 판이 끝나면 reset() 으로 다시 등록할 수 있게 한다. */
+   공용 태블릿 원칙: 도전자 정보는 sessionStorage(탭을 닫으면 사라짐)에만 둔다.
+   놀이터에서 도전자를 미리 적고 들어오면(auto), 결과 화면이 뜨는 순간 묻지 않고
+   바로 저장하고, 같은 판을 이어 하면 그 한 줄을 최신 기록으로 덮어쓴다.
+   도전자 정보가 없으면(개별 QR로 바로 들어온 경우) 예전처럼 모달로 묻는다. */
 var GameRec = (function () {
   'use strict';
 
   var API = 'https://hlqyzstixodeqywgfmvg.supabase.co';
   var KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhscXl6c3RpeG9kZXF5d2dmbXZnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ4MjEwNDcsImV4cCI6MjExMDM5NzA0N30.pgZlwx_9cNMM9CjUag6SBl5k5unOM2SI9f0yn3HA2cQ';
+  var CH_KEY = 'wj_challenger_v1';   /* 놀이터와 게임이 함께 쓰는 도전자 자리(sessionStorage) */
 
   var PANEL =
     '<section class="grec" id="grec" hidden aria-label="기록 남기기">' +
@@ -556,13 +573,76 @@ var GameRec = (function () {
       '</div>' +
     '</div>';
 
-  var cfg = null;          /* {id, title, result:function(){...}} */
+  var TOAST =
+    '<div class="grec-toast" id="grecToast" role="status" aria-live="polite" hidden>' +
+      '<p class="grec-toast-t" id="grecToastT"></p>' +
+      '<p class="grec-toast-s" id="grecToastS"></p>' +
+    '</div>';
+
+  var cfg = null;          /* {id, title, result:function(){...}, auto, progress} */
   var modal = false;
   var mem = { g: '', n: '', s: '' };
   var sent = false, busy = false, wired = false;
+  var auto = false;
+  var CH = null;           /* {g:1~6, n:1~99, s:''} */
+  var saved = { id: null, fp: '' };   /* 이 판에서 마지막으로 보낸 기록 */
+  var saving = false, leaving = false, toastTimer = 0, toastHost = null;
 
   function $(id) { return document.getElementById(id); }
 
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  /* ------------------------------------------------------------ 도전자 */
+  function cleanName(s) {
+    return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, 10);
+  }
+
+  function valid(g, n) {
+    return (g >= 1 && g <= 6 && n >= 1 && n <= 99);
+  }
+
+  function storeCH(ch) {
+    try {
+      if (ch) { sessionStorage.setItem(CH_KEY, JSON.stringify(ch)); }
+      else { sessionStorage.removeItem(CH_KEY); }
+    } catch (e) {}
+  }
+
+  function loadChallenger() {
+    var g = 0, n = 0, s = '', q = null, raw = null, o = null;
+    try { q = new URLSearchParams(location.search); } catch (e) { q = null; }
+    if (q) {
+      g = parseInt(q.get('g') || '', 10);
+      n = parseInt(q.get('n') || '', 10);
+      s = cleanName(q.get('name'));
+      if (valid(g, n)) {
+        CH = { g: g, n: n, s: s };
+        storeCH(CH);
+        return CH;
+      }
+    }
+    try { raw = sessionStorage.getItem(CH_KEY); } catch (e) { raw = null; }
+    if (raw) {
+      try { o = JSON.parse(raw) || {}; } catch (e) { o = null; }
+      if (o) {
+        g = parseInt(o.g, 10); n = parseInt(o.n, 10); s = cleanName(o.s);
+        if (valid(g, n)) { CH = { g: g, n: n, s: s }; return CH; }
+      }
+    }
+    return null;
+  }
+
+  function chLabel(ch) {
+    var c = ch || CH;
+    if (!c) { return ''; }
+    return c.g + '학년 ' + c.n + '번' + (c.s ? ' ' + c.s : '');
+  }
+
+  /* ------------------------------------------------------------ 통신 */
   function post(fn, body, done) {
     var xhr = new XMLHttpRequest();
     var finished = false;
@@ -592,6 +672,132 @@ var GameRec = (function () {
     }
   }
 
+  /* ------------------------------------------------------------ 토스트 */
+  function makeToast() {
+    if (toastHost) { return; }
+    try {
+      var host = document.createElement('div');
+      host.innerHTML = TOAST;
+      toastHost = host.firstChild;
+      document.body.appendChild(toastHost);
+    } catch (e) { toastHost = null; }
+  }
+
+  function toast(text, sub, bad) {
+    makeToast();
+    if (!toastHost) { return; }
+    var t = $('grecToastT'), s = $('grecToastS');
+    if (t) { t.textContent = text || ''; }
+    if (s) { s.textContent = sub || ''; s.hidden = !sub; }
+    toastHost.className = 'grec-toast show' + (bad ? ' bad' : '');
+    toastHost.hidden = false;
+    if (toastTimer) { clearTimeout(toastTimer); }
+    toastTimer = setTimeout(function () {
+      toastHost.className = 'grec-toast';
+      toastHost.hidden = true;
+    }, bad ? 4200 : 3000);
+  }
+
+  /* ------------------------------------------------------------ 기록 값 */
+  function current() {
+    var r = (cfg && cfg.result) ? (cfg.result() || {}) : {};
+    return {
+      score: Math.max(0, Math.round(typeof r.score === 'number' ? r.score : 0)),
+      detail: r.detail ? String(r.detail).slice(0, 160) : '',
+      dur: (typeof r.durationSec === 'number' && r.durationSec > 0)
+        ? Math.round(r.durationSec * 10) / 10 : null
+    };
+  }
+
+  function fingerprint(r) {
+    return r.score + '|' + r.detail + '|' + (r.dur == null ? '' : r.dur);
+  }
+
+  function hasProgress() {
+    if (!auto || !CH) { return false; }
+    if (!cfg.progress) { return true; }
+    try { return !!cfg.progress(); } catch (e) { return false; }
+  }
+
+  function bodyFor(r, id) {
+    var b = {
+      p_game_id: cfg.id,
+      p_game_title: cfg.title,
+      p_grade: CH.g,
+      p_student_num: CH.n,
+      p_student_name: CH.s || null,
+      p_score: r.score,
+      p_detail: r.detail || null,
+      p_duration_sec: r.dur
+    };
+    if (id) { b.p_id = id; }
+    return b;
+  }
+
+  function resultLine(r) {
+    var bits = [];
+    if (r.detail) { bits.push(r.detail); }
+    return bits.join(' · ');
+  }
+
+  /* 도전자가 미리 있으면 묻지 않고 바로 저장. 같은 내용이면 다시 보내지 않는다. */
+  function saveNow(why, done) {
+    var cb = done || function () {};
+    if (!auto || !CH || saving) { cb(); return false; }
+    if (!hasProgress()) { cb(); return false; }
+    var r = current();
+    var fp = fingerprint(r);
+    if (fp === saved.fp) { cb(); return false; }
+
+    var useId = !!saved.id;
+    saving = true;
+    post(useId ? 'game_record_update' : 'game_record_submit', bodyFor(r, useId), function (err, data) {
+      if (!err && data && data.ok) {
+        if (!useId && data.id) { saved.id = data.id; }
+        saved.fp = fp;
+        saving = false;
+        toast('✅ ' + chLabel() + ' 기록 저장 완료!', resultLine(r));
+        cb();
+        return;
+      }
+      if (useId) {
+        /* 선생님이 기록을 지웠거나 못 찾으면 새 줄로 다시 보낸다 */
+        saved.id = null;
+        saving = false;
+        saveNow(why, cb);
+        return;
+      }
+      saving = false;
+      toast('⚠️ 기록을 보내지 못했어요', '잠시 뒤 다시 보낼게요.', true);
+      cb();
+    });
+    return true;
+  }
+
+  /* 페이지를 닫거나 다른 게임으로 나갈 때: 보내기만 하고 결과는 기다리지 않는다 */
+  function flush(why) {
+    if (!auto || !CH || saving) { return; }
+    if (!hasProgress()) { return; }
+    var r = current();
+    var fp = fingerprint(r);
+    if (fp === saved.fp) { return; }
+    var useId = !!saved.id;
+    var url = API + '/rest/v1/rpc/' + (useId ? 'game_record_update' : 'game_record_submit');
+    var body = JSON.stringify(bodyFor(r, useId));
+    try {
+      if (typeof fetch === 'function') {
+        fetch(url, {
+          method: 'POST',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json', 'apikey': KEY, 'Authorization': 'Bearer ' + KEY },
+          body: body
+        });
+        saved.fp = fp;      /* 나가는 중이므로 같은 기록을 또 보내지 않는다 */
+      }
+    } catch (e) {}
+  }
+
+  /* ------------------------------------------------------------ 기록 칸(모달) */
   function say(text, bad) {
     var m = $('grecMsg');
     if (!m) { return; }
@@ -625,7 +831,7 @@ var GameRec = (function () {
     if (!cfg || busy || sent) { return; }
     var gEl = $('grecGrade'), nEl = $('grecNum'), sEl = $('grecName');
     var g = parseInt(gEl.value, 10), n = parseInt(nEl.value, 10);
-    var s = (sEl.value || '').replace(/\s+/g, ' ').trim();
+    var s = cleanName(sEl.value);
     if (!(g >= 1 && g <= 6)) {
       say('학년을 1~6 사이 숫자로 적어 주세요.', true);
       try { gEl.focus(); } catch (e) {}
@@ -636,7 +842,7 @@ var GameRec = (function () {
       try { nEl.focus(); } catch (e) {}
       return;
     }
-    mem.g = String(g); mem.n = String(n); mem.s = s ? s.slice(0, 10) : '';
+    mem.g = String(g); mem.n = String(n); mem.s = s || '';
 
     var r = (cfg.result && cfg.result()) || {};
     var body = {
@@ -696,11 +902,51 @@ var GameRec = (function () {
     if (!sEl.value) { sEl.value = mem.s; }
   }
 
+  /* 놀이터로 나가는 링크를 누르면, 아직 안 보낸 기록을 먼저 보내고 넘어간다 */
+  function guardLinks() {
+    if (!auto || !document.querySelectorAll) { return; }
+    var host = location.hostname || '';
+    var links = document.querySelectorAll('a[href]'), i;
+    for (i = 0; i < links.length; i++) {
+      (function (a) {
+        var href = a.getAttribute('href') || '';
+        if (!host || href.indexOf(host) < 0 || href.indexOf('/games/') < 0) { return; }
+        a.addEventListener('click', function (ev) {
+          if (leaving || !CH || !hasProgress()) { return; }
+          var r = current();
+          if (fingerprint(r) === saved.fp) { return; }
+          ev.preventDefault();
+          var target = a.href;
+          var go = function () {
+            if (leaving) { return; }
+            leaving = true;
+            try { location.href = target; } catch (e) {}
+          };
+          setTimeout(go, 1200);
+          saveNow('leave', go);
+        });
+      })(links[i]);
+    }
+  }
+
+  function listenUnload() {
+    if (!auto || !window.addEventListener) { return; }
+    window.addEventListener('pagehide', function () { flush('pagehide'); });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden') {
+        /* 앱 전환은 곧 돌아올 수 있으니 결과를 확인하는 일반 저장을 먼저 시도한다 */
+        if (!saving) { saveNow('hidden'); }
+      }
+    });
+  }
+
   var api = {
-    /* opts: {id, title, slot:'elementId'|null, modal:true|false, result:function()} */
+    /* opts: {id, title, slot:'elementId'|null, modal:true|false, result:function(),
+              auto:true, progress:function()} */
     setup: function (opts) {
       cfg = opts || {};
       modal = !!cfg.modal;
+      auto = !!cfg.auto;
       if (modal) {
         try {
           var host = document.createElement('div');
@@ -719,9 +965,24 @@ var GameRec = (function () {
       if (gEl) { gEl.value = ''; }
       if (nEl) { nEl.value = ''; }
       if (sEl) { sEl.value = ''; }
+      if (auto) {
+        loadChallenger();
+        makeToast();
+        guardLinks();
+        listenUnload();
+        /* 미리 적은 도전자가 있으면 결과 화면의 기록 칸은 접어 둔다 */
+        var inline = $('grec');
+        if (CH && inline && !modal) { inline.hidden = true; }
+      }
     },
     show: function () {
       var box = $('grec');
+      /* 도전자가 미리 있으면 묻지 않고 바로 저장하고 칸은 접는다 */
+      if (auto && CH) {
+        if (box) { box.hidden = true; }
+        saveNow('result');
+        return;
+      }
       if (!box) { return; }
       refresh();
       box.hidden = false;
@@ -733,6 +994,7 @@ var GameRec = (function () {
       box.hidden = true;
     },
     open: function (title, sum) {
+      if (auto && CH) { saveNow('open'); return; }
       var mask = $('grecMask');
       if (!mask) { return; }
       var t = $('grecTtl');
@@ -757,7 +1019,24 @@ var GameRec = (function () {
       if (modal) { api.close(); }
       fill();
     },
-    isSent: function () { return sent; }
+    isSent: function () { return sent; },
+    /* ---- 자동 기록(도전자를 미리 적고 들어온 경우) ---- */
+    who: function () { return CH ? { g: CH.g, n: CH.n, s: CH.s } : null; },
+    hasChallenger: function () { return !!CH; },
+    label: function () { return chLabel(); },
+    /* 게임 쪽 버튼(🏆 기록)이 부르는 함수: 도전자가 있으면 그 자리에서 저장하고 true */
+    autoSave: function (why) {
+      if (!auto || !CH) { return false; }
+      saveNow(why || 'button');
+      return true;
+    },
+    saveNow: function (why) { return saveNow(why); },
+    /* 다른 친구로 바뀔 때: 기억해 둔 도전자를 지운다(놀이터에서 다시 적는다) */
+    forgetChallenger: function () {
+      CH = null;
+      saved.id = null; saved.fp = '';
+      storeCH(null);
+    }
   };
 
   return api;
@@ -1275,6 +1554,8 @@ var GameRec = (function () {
   var recPaused = false;
   function openRecord() {
     sfx('tap');
+    /* 놀이터에서 도전자를 미리 적었으면 묻지 않고 지금 기록을 바로 보낸다 */
+    if (GameRec.autoSave('record')) { return; }
     /* 모달을 열어 둔 사이에 시간이 흘러 판이 끝나지 않도록 잠깐 멈춘다 */
     if (S.phase === 'play' && !S.paused) { recPaused = true; setPaused(true); }
     GameRec.open('🏆 기록 남기기');
@@ -1290,6 +1571,12 @@ var GameRec = (function () {
     if (typeof window.confirm === 'function' && !window.confirm(msg)) { return; }
     S.stageScores = {};
     startRound(1);
+    /* 새 친구가 이어서 할 수 있으니, 미리 적어 둔 도전자도 놀이터로 돌려보낸다 */
+    if (GameRec.hasChallenger()) {
+      GameRec.forgetChallenger();
+      toast('새 도전자! 놀이터에서 학년·번호를 다시 적어 주세요');
+      return;
+    }
     toast('새 도전자! 누적 점수를 지웠어요');
   }
 
@@ -1482,11 +1769,13 @@ var GameRec = (function () {
 
   function init() {
     GameRec.setup({
-      id: 'math', title: '♡왕전초 연산왕!♡', modal: true,
+      id: 'math', title: '♡왕전초 연산왕!♡', modal: true, auto: true,
+      progress: function () { return S.phase === 'result' || totalScore() > 0; },
       result: function () {
         var total = totalScore();
+        var head = S.phase === 'result' ? (S.level + '단계') : (S.level + '단계 도전 중');
         return { score: total,
-                 detail: S.level + '단계 · 단계 ' + S.score + '점 · 누적 ' + total + '점 · 맞힌 ' + S.correct + '/5',
+                 detail: head + ' · 단계 ' + S.score + '점 · 누적 ' + total + '점 · 맞힌 ' + S.correct + '/5',
                  durationSec: S.elapsed };
       }
     });
